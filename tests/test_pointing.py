@@ -39,6 +39,12 @@ def pointing_action(angle=None, tolerance=20.0, depth=None, target="Camera"):
     }
 
 
+def camera_pointing_action(angle=-90, target="Camera 2", scene="Dance"):
+    action = pointing_action(angle=angle, target=target)
+    action.update({"kind": "camera", "scene": scene, "camera_group": "dance-cameras"})
+    return action
+
+
 def gesture_hand(index_extended=True, horizontal=False):
     """Build an upright hand with the index extended or curled and other fingers curled."""
     landmarks = [lm_point() for _ in range(21)]
@@ -145,6 +151,80 @@ class PointingGateTests(unittest.TestCase):
         self.assertTrue(gesture_obs.pointing_allowed(None, poses, "1-finger", ml_override=True))
         self.assertFalse(gesture_obs.pointing_allowed(None, poses, "none", ml_override=True))
         self.assertFalse(gesture_obs.pointing_allowed(None, poses, "rock-on", ml_override=True))
+
+
+class ActiveScenePointingTests(unittest.TestCase):
+    def setUp(self):
+        self.actions = {
+            "point-cam-1": camera_pointing_action(180, target="Camera 1"),
+            "point-cam-2": camera_pointing_action(-90, target="Camera 2"),
+            "point-cam-3": camera_pointing_action(0, target="Camera 3"),
+        }
+        self.mapper = gesture_obs.DirectionalPointingMapper.from_actions(self.actions)
+
+    def test_camera_zones_apply_in_dance_but_not_other_scenes(self):
+        landmarks = gesture_hand(index_extended=True)
+        dance_mapper = self.mapper.for_active_scene("Dance")
+        self.assertIsNotNone(dance_mapper)
+        self.assertEqual(dance_mapper.map(landmarks, aspect=1.0), "point-cam-2")
+        self.assertIsNone(self.mapper.for_active_scene("Purple Voyager (Gaming)"))
+
+    def test_one_finger_scene_gesture_falls_through_outside_dance(self):
+        path = Path(__file__).resolve().parents[1] / "pointing.config.example.json"
+        actions = gesture_obs.load_action_map(path)
+        mapper = gesture_obs.DirectionalPointingMapper.from_actions(actions)
+        landmarks = gesture_hand(index_extended=True)
+        classification = gesture_obs.classify_gesture(landmarks, aspect=1.0)
+        pose, ray = gesture_obs.map_pointing_pose(
+            classification.pose,
+            mapper,
+            classification,
+            landmarks,
+            True,
+            None,
+            False,
+            "Purple Voyager (Gaming)",
+            aspect=1.0,
+        )
+        self.assertEqual(pose, "1-finger")
+        self.assertIsNone(ray)
+        self.assertEqual(actions[pose]["kind"], "scene")
+        self.assertEqual(actions[pose]["target"], "Purple Voyager (Just Chatting)")
+
+    def test_unknown_active_scene_keeps_camera_zones_available_for_dry_run(self):
+        landmarks = gesture_hand(index_extended=True)
+        classification = gesture_obs.classify_gesture(landmarks, aspect=1.0)
+        pose, ray = gesture_obs.map_pointing_pose(
+            classification.pose,
+            self.mapper,
+            classification,
+            landmarks,
+            True,
+            None,
+            False,
+            None,
+            aspect=1.0,
+        )
+        self.assertEqual(pose, "point-cam-2")
+        self.assertIsNotNone(ray)
+
+    def test_default_scene_gestures_remain_loaded_with_camera_config(self):
+        path = Path(__file__).resolve().parents[1] / "pointing.config.example.json"
+        actions = gesture_obs.load_action_map(path)
+        for pose, expected in gesture_obs.DEFAULT_ACTIONS.items():
+            with self.subTest(pose=pose):
+                self.assertEqual(actions[pose], expected)
+
+    def test_whole_scene_pointing_zones_remain_available_outside_dance(self):
+        actions = dict(self.actions)
+        actions["point-ending"] = pointing_action(-90, target="Ending")
+        mapper = gesture_obs.DirectionalPointingMapper.from_actions(actions)
+        active_mapper = mapper.for_active_scene("Purple Voyager (Gaming)")
+        self.assertIsNotNone(active_mapper)
+        self.assertEqual(active_mapper.pose_names, frozenset({"point-ending"}))
+        self.assertEqual(
+            active_mapper.map(gesture_hand(index_extended=True), aspect=1.0), "point-ending"
+        )
 
 
 class PointingConfigTests(unittest.TestCase):

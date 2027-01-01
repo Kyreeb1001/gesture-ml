@@ -115,7 +115,9 @@ Pointing requires either:
 - Rule geometry: a clearly extended index with middle, ring, and pinky curled. This also supports horizontal points that do not classify as upright `1-finger`.
 - A confident MLP `1-finger` class or a class whose name matches a configured pointing action. Confident `none` and unrelated classes block pointing.
 
-When zones are configured, a clear index-only point is reserved for camera selection. If no zone matches, it does **not** fall through to the generic `1-finger` action. Selected zones still pass through smoothing, hold, latch, cooldown, and OBS execution.
+Camera zones and camera actions are scoped to their configured OBS `scene`. When another scene is active, they do not reserve index-only pointing, and direct MLP camera labels are ignored. This preserves the default `1-finger` action and all other existing scene gestures outside `Dance`. Whole-scene `scene` pointing actions are not restricted by this camera-scope rule. When the active scene is unknown, such as during dry-run calibration, camera zones remain available.
+
+While `Dance` is active and its camera zones are eligible, a clear index-only point is reserved for camera selection. If no zone matches, it does **not** fall through to the generic `1-finger` action. Selected zones still pass through smoothing, hold, latch, cooldown, and OBS execution.
 
 Calibrate with a dry run; the preview and MJPEG overlay display `point angle=... depth=...` while the gate is active:
 

@@ -246,6 +246,15 @@ def action_summary(action):
     return target or kind
 
 
+def action_allowed_in_active_scene(action, active_scene):
+    """Camera actions require their named scene; unknown scenes remain available for dry-run setup."""
+    return (
+        action.get("kind", "scene") != "camera"
+        or active_scene is None
+        or action.get("scene") == active_scene
+    )
+
+
 def camera_group_sources(actions, action):
     """Return unique source names in the action's scene + camera_group, preserving config order."""
     scene = action.get("scene", "")
@@ -529,6 +538,8 @@ class PointingZone:
     tolerance_deg: float
     min_depth: float
     max_depth: float
+    kind: str = "scene"
+    scene: str | None = None
 
     @classmethod
     def from_action(cls, pose, action):
@@ -560,7 +571,20 @@ class PointingZone:
         min_depth, max_depth = (float(v) for v in depth)
         if math.isnan(min_depth) or math.isnan(max_depth) or min_depth > max_depth:
             raise ValueError(f"Pointing action {pose!r} depth requires minimum <= maximum")
-        return cls(pose, target, angle, tolerance, min_depth, max_depth)
+        return cls(
+            pose=pose,
+            target=target,
+            angle_deg=angle,
+            tolerance_deg=tolerance,
+            min_depth=min_depth,
+            max_depth=max_depth,
+            kind=kind,
+            scene=(str(action.get("scene", "")).strip() or None) if kind == "camera" else None,
+        )
+
+    def is_available_in_scene(self, active_scene):
+        """Scope camera zones to their OBS scene without restricting whole-scene pointing actions."""
+        return self.kind != "camera" or active_scene is None or self.scene == active_scene
 
     def matches(self, ray):
         if ray is None or not self.min_depth <= ray.dz <= self.max_depth:
@@ -589,6 +613,13 @@ class DirectionalPointingMapper:
         ]
         return cls(zones) if zones else None
 
+    def for_active_scene(self, active_scene):
+        """Return zones eligible in the active scene, or None when pointing should not intercept poses."""
+        zones = tuple(zone for zone in self.zones if zone.is_available_in_scene(active_scene))
+        if len(zones) == len(self.zones):
+            return self
+        return DirectionalPointingMapper(zones) if zones else None
+
     def match(self, ray):
         for zone in self.zones:
             if zone.matches(ray):
@@ -604,6 +635,33 @@ def pointing_allowed(classification, pointing_poses, ml_label=None, ml_override=
     if ml_override:
         return ml_label == "1-finger" or ml_label in pointing_poses
     return bool(classification and classification.pointing_ok)
+
+
+def map_pointing_pose(
+    raw_pose,
+    pointing_mapper,
+    classification,
+    lm,
+    in_zone,
+    ml_label,
+    ml_override,
+    active_scene,
+    aspect=DEFAULT_DETECT_ASPECT,
+    mirrored=False,
+):
+    """Return (pose, ray), preserving the classifier pose when no scene-eligible zones exist."""
+    active_mapper = (
+        pointing_mapper.for_active_scene(active_scene) if pointing_mapper is not None else None
+    )
+    if (
+        active_mapper is None
+        or lm is None
+        or not in_zone
+        or not pointing_allowed(classification, active_mapper.pose_names, ml_label, ml_override)
+    ):
+        return raw_pose, None
+    pointing_ray = compute_pointing_ray(lm, aspect=aspect, mirrored=mirrored)
+    return active_mapper.match(pointing_ray), pointing_ray
 
 
 def pick_tess_reaction(action_target, index=None):
@@ -1769,6 +1827,14 @@ def execute_action(backend, action, args, actions=None):
 
     if kind == "camera":
         scene = action.get("scene", "")
+        active_scene = getattr(backend, "active_scene", None)
+        if not action_allowed_in_active_scene(action, active_scene):
+            return {
+                "fired": False,
+                "update_cooldown": None,
+                "action_text": f"ignored (active scene: {active_scene})",
+                "log": f"gesture={label} -> camera ignored (active scene is \"{active_scene}\", requires \"{scene}\")",
+            }
         camera_group = action.get("camera_group", "")
         sources = camera_group_sources(actions, action) if actions is not None else (target,)
         res = backend.switch_camera(
@@ -2299,20 +2365,22 @@ def main(argv=None):
                     ml_override = True
                     raw_pose = None if ml_label == "none" else ml_label
 
-            # Configured pointing zones reserve clear index-only points for camera selection.
-            # The MLP can gate pointing classes, while a confident 'none' or unrelated pose blocks them.
-            # No zone match deliberately produces no action instead of firing generic "1-finger".
-            pointing_ray = None
-            if (
-                pointing_mapper is not None
-                and lm0 is not None
-                and in_zone
-                and pointing_allowed(classification, pointing_mapper.pose_names, ml_label, ml_override)
-            ):
-                pointing_ray = compute_pointing_ray(
-                    lm0, aspect=detect_aspect, mirrored=not args.no_flip
-                )
-                raw_pose = pointing_mapper.match(pointing_ray)
+            # Camera zones reserve index-only points only in their named OBS scene. Elsewhere,
+            # preserve the classifier/MLP pose so existing gestures such as "1-finger" still work.
+            # Unknown scenes (notably dry-run calibration) leave all pointing zones available.
+            active_scene = getattr(backend, "active_scene", None)
+            raw_pose, pointing_ray = map_pointing_pose(
+                raw_pose,
+                pointing_mapper,
+                classification,
+                lm0,
+                in_zone,
+                ml_label,
+                ml_override,
+                active_scene,
+                aspect=detect_aspect,
+                mirrored=not args.no_flip,
+            )
 
             # Dynamic swipes bypass static pose smoothing since they are instantaneous motion events.
             dyn_pose = dynamic_tracker.update(lm0 if in_zone else None, now, aspect=detect_aspect) if dynamic_tracker else None
@@ -2323,6 +2391,9 @@ def main(argv=None):
                 pose = smoother.update(raw_pose)
 
             action = actions.get(pose) if pose else None
+            # Also block direct MLP camera labels outside their scene before they charge the hold UI.
+            if action is not None and not action_allowed_in_active_scene(action, active_scene):
+                action = None
             gesture_name = action.get("label", pose) if action else None
             target_desc = action_summary(action) if action else None
 

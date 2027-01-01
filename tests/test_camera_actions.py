@@ -144,6 +144,7 @@ class CameraExecutionTests(unittest.TestCase):
             "three": camera_action("Camera 3"),
         }
         backend = mock.Mock()
+        backend.active_scene = "Dance"
         backend.switch_camera.return_value = {
             "ok": True,
             "switched": True,
@@ -163,6 +164,7 @@ class CameraExecutionTests(unittest.TestCase):
 
     def test_execute_action_dry_run_reports_camera_source(self):
         backend = mock.Mock()
+        backend.active_scene = None
         backend.switch_camera.return_value = {
             "ok": True,
             "switched": False,
@@ -175,6 +177,17 @@ class CameraExecutionTests(unittest.TestCase):
         self.assertTrue(outcome["fired"])
         self.assertEqual(outcome["update_cooldown"], "scene")
         self.assertIn("Dance/Camera 1", outcome["action_text"])
+
+    def test_direct_mlp_camera_action_is_blocked_outside_named_scene(self):
+        backend = mock.Mock()
+        backend.active_scene = "Purple Voyager (Gaming)"
+        args = SimpleNamespace(dry_run=False, cooldown=0.8, action_cooldown=3.0)
+        outcome = gesture_obs.execute_action(backend, camera_action("Camera 1"), args)
+
+        self.assertFalse(outcome["fired"])
+        self.assertIsNone(outcome["update_cooldown"])
+        self.assertIn("ignored", outcome["action_text"])
+        backend.switch_camera.assert_not_called()
 
 
 class RouterCameraTests(unittest.TestCase):
