@@ -84,6 +84,10 @@ ENDING_MAX_WRIST_DRIFT = 0.12  # normalized frame distance; rejects waving while
 CLIP_MAX_WRIST_DRIFT = 0.10
 DEFAULT_COOLDOWN_SECONDS = float(os.getenv("GESTURE_COOLDOWN_SECONDS", "3.0"))
 DEFAULT_ACTION_COOLDOWN_SECONDS = float(os.getenv("GESTURE_ACTION_COOLDOWN_SECONDS", "3.0"))
+# Low-latency preset for rapid on-beat scene switching (--dance-mode / GESTURE_DANCE_MODE=1).
+# Ending and non-scene safety holds stay protected by required_hold_seconds().
+DANCE_MODE_HOLD_SECONDS = 0.15
+DANCE_MODE_COOLDOWN_SECONDS = 0.8
 DEFAULT_CAM_WIDTH = int(os.getenv("CAM_WIDTH", "640"))
 DEFAULT_CAM_HEIGHT = int(os.getenv("CAM_HEIGHT", "360"))
 DEFAULT_CAM_FPS = int(os.getenv("CAM_FPS", "30"))
@@ -1619,9 +1623,21 @@ def parse_args(argv=None):
     p.add_argument("--model", default=DEFAULT_MODEL_PATH, help="Path to hand_landmarker.task")
     p.add_argument("--config", default=os.getenv("GESTURE_CONFIG", ""), help="Optional JSON file overriding pose actions")
     p.add_argument("--scenes-only", action="store_true", help="Only enable OBS scene-switch gestures (disable marker/clip/Tess)")
-    p.add_argument("--hold", type=float, default=DEFAULT_HOLD_SECONDS, help="Hold debounce seconds (default: 0.25)")
+    p.add_argument(
+        "--dance-mode",
+        action="store_true",
+        default=os.getenv("GESTURE_DANCE_MODE", "").strip().lower() in ("1", "true", "yes", "on"),
+        help=(
+            f"Low-latency preset for rapid scene cuts "
+            f"(hold={DANCE_MODE_HOLD_SECONDS:.2f}s, cooldown={DANCE_MODE_COOLDOWN_SECONDS:.1f}s; "
+            f"explicit --hold/--cooldown override)"
+        ),
+    )
+    # Default to None so we can distinguish an explicit CLI flag from an unset default
+    # when resolving --dance-mode precedence after parsing.
+    p.add_argument("--hold", type=float, default=None, help="Hold debounce seconds (default: 0.25, or 0.15 with --dance-mode)")
     p.add_argument("--ending-hold", type=float, default=DEFAULT_ENDING_HOLD_SECONDS, help="Hold debounce seconds for Ending scene (default: 0.6)")
-    p.add_argument("--cooldown", type=float, default=DEFAULT_COOLDOWN_SECONDS, help="Scene switch cooldown seconds (default: 3.0)")
+    p.add_argument("--cooldown", type=float, default=None, help="Scene switch cooldown seconds (default: 3.0, or 0.8 with --dance-mode)")
     p.add_argument("--action-cooldown", type=float, default=DEFAULT_ACTION_COOLDOWN_SECONDS, help="Non-scene action cooldown seconds (default: 3.0)")
     p.add_argument("--min-det-conf", type=float, default=float(os.getenv("GESTURE_MIN_DET_CONF", "0.7")), help="Min hand detection confidence")
     p.add_argument("--min-track-conf", type=float, default=float(os.getenv("GESTURE_MIN_TRACK_CONF", "0.6")), help="Min hand tracking confidence")
@@ -1700,7 +1716,13 @@ def parse_args(argv=None):
         help="Run a timed FPS/latency benchmark (seconds, default 10) and exit",
     )
     p.add_argument("--synthetic", action="store_true", help="Use synthetic frames with --benchmark (no camera)")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    # Precedence order: explicit CLI flag > --dance-mode preset > standard default.
+    if args.hold is None:
+        args.hold = DANCE_MODE_HOLD_SECONDS if args.dance_mode else DEFAULT_HOLD_SECONDS
+    if args.cooldown is None:
+        args.cooldown = DANCE_MODE_COOLDOWN_SECONDS if args.dance_mode else DEFAULT_COOLDOWN_SECONDS
+    return args
 
 
 def main(argv=None):
@@ -1796,7 +1818,8 @@ def main(argv=None):
         f"Gesture watcher started | cam={args.cam} ({cap.actual_width}x{cap.actual_height} -> "
         f"{DETECT_SIZE[0]}x{DETECT_SIZE[1]}) | hold={args.hold:.2f}s (ending={args.ending_hold:.2f}s) "
         f"cooldown={args.cooldown:.2f}s | "
-        f"target={route_desc}{' | preview=ON' if args.preview else ''}{' | DRY-RUN' if args.dry_run else ''}"
+        f"target={route_desc}{' | preview=ON' if args.preview else ''}"
+        f"{' | DRY-RUN' if args.dry_run else ''}{' | DANCE-MODE' if args.dance_mode else ''}"
     )
     log("Mappings: " + ", ".join(f"{p} -> {action_summary(a)}" for p, a in actions.items()))
 
@@ -2078,7 +2101,8 @@ def main(argv=None):
                             track_conf = min(0.95, round(track_conf + 0.05, 2))
                             recreate = True
                         elif key == ord("r"):
-                            hold_seconds, det_conf, track_conf = DEFAULT_HOLD_SECONDS, 0.7, 0.6
+                            hold_seconds = DANCE_MODE_HOLD_SECONDS if args.dance_mode else DEFAULT_HOLD_SECONDS
+                            det_conf, track_conf = 0.7, 0.6
                             recreate = True
                         if recreate:
                             landmarker.close()
