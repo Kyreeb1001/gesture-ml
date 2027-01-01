@@ -5,9 +5,9 @@ set -euo pipefail
 # Usage:
 #   ./jetson/deploy_gesture.sh <jetson-user>@<jetson-host>
 # Example:
-#   ./jetson/deploy_gesture.sh kai@kai-desktop.local
+#   ./jetson/deploy_gesture.sh <user>@<jetson-host>.local
 
-TARGET="${1:-${USER}@kai-desktop.local}"
+TARGET="${1:-${USER}@jetson.local}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ENV_FILE="$REPO_ROOT/.env"
 MODEL_LOCAL="$HOME/gesture-obs/hand_landmarker.task"
@@ -18,7 +18,7 @@ if [[ ! -f "$REPO_ROOT/gesture/gesture_obs.py" ]]; then
   exit 1
 fi
 
-# Read non-secret defaults and CONTROL_TOKEN from govee-stream/.env if present
+# Read non-secret defaults and CONTROL_TOKEN from local .env if present
 get_env() {
   local key="$1" default="${2:-}"
   if [[ -f "$ENV_FILE" ]]; then

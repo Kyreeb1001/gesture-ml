@@ -3,8 +3,8 @@
 Low-latency webcam hand-gesture switcher & stream controller for OBS (MediaPipe Tasks HandLandmarker).
 
 Designed to run fast on macOS and headless on ARM64 Linux (Jetson Orin Nano).
-Works standalone (direct OBS WebSocket) or routed through govee-stream's control server
-(--control-url http://<mac-host>:8765) for shared voice/gesture cooldowns, markers, clips, and Tess.
+Works standalone (direct OBS WebSocket) or routed through an optional HTTP control server
+(--control-url) for shared cooldowns, markers, clips, and custom actions.
 
 Default gesture map:
   1 finger  (1,0,0,0)             -> scene: "Purple Voyager (Just Chatting)"
@@ -157,7 +157,7 @@ def log(msg):
 
 
 def resolve_obs_password():
-    """Accept both OBS_WS_PASSWORD (govee-stream) and OBS_PASSWORD (standalone)."""
+    """Accept both OBS_WS_PASSWORD and OBS_PASSWORD environment variables."""
     return os.getenv("OBS_WS_PASSWORD") or os.getenv("OBS_PASSWORD") or ""
 
 
@@ -805,8 +805,8 @@ class LatestFrameCapture:
 
 class SharedCooldownFile:
     """
-    Optional cross-process cooldown lock file shared with govee-stream's scene_router.py
-    when running locally without control/server.py.
+    Optional cross-process cooldown lock file shared with an external scene router
+    when running locally without an HTTP control server.
     """
 
     def __init__(self, path):
@@ -975,7 +975,7 @@ class DirectOBSBackend:
 
 class ControlRouterBackend:
     """
-    Routes gesture triggers through govee-stream's control server (/api/obs/scene,
+    Routes gesture triggers through an optional HTTP control server (/api/obs/scene,
     /api/obs/clip, /api/marker, /api/cat/say, /api/gesture/light), sharing OBS
     credentials, active-scene sync, and cooldowns. Accepts comma-separated URLs
     for mDNS -> LAN IP failover, plus optional DirectOBSBackend fallback.
@@ -1631,7 +1631,7 @@ def parse_args(argv=None):
     p.add_argument(
         "--control-url",
         default=os.getenv("GESTURE_CONTROL_URL", ""),
-        help="Optional govee-stream control server URL (e.g. http://127.0.0.1:8765) for shared scene routing",
+        help="Optional HTTP control server URL for shared scene routing",
     )
     p.add_argument(
         "--control-token",

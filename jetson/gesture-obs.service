@@ -1,5 +1,5 @@
 # Systemd user/system service for headless Jetson Orin Nano deployment.
-# Canonical copy lives in govee-stream/jetson/gesture-obs.service.
+# Canonical copy lives in jetson/gesture-obs.service.
 # Install as a user service (no root needed, auto-starts with linger):
 #   mkdir -p ~/.config/systemd/user
 #   cp ~/gesture-obs/gesture-obs.service ~/.config/systemd/user/

@@ -1,1 +1,1 @@
-"""Webcam hand-gesture controller package for govee-stream."""
+"""Webcam hand-gesture recognition and OBS/HTTP controller package."""
