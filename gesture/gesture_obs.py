@@ -153,6 +153,8 @@ class GestureClassification:
     thumb_out: bool
     thumb_dir: str | None
     palm_len: float
+    # True for a clear index-only point, including horizontal points that are not "1-finger".
+    pointing_ok: bool = False
 
 
 def log(msg):
@@ -365,6 +367,9 @@ def classify_gesture(lm, aspect=DEFAULT_DETECT_ASPECT):
     curleds = [e[1] for e in evals]
     up_dys = [e[2] for e in evals]
     up_bits = tuple(1 if (ext and up > 0.12) else 0 for ext, _, up in evals)
+    # Directional pointing needs a direction-independent gate: horizontal points rarely satisfy
+    # the upright "1-finger" up_dy check, but still require one extended index and three curled fingers.
+    pointing_ok = ext_geoms[0] and all(curleds[1:])
 
     # Thumb evaluation: uses landmarks 2 (MCP), 3 (IP), 4 (TIP) against index/middle/pinky knuckles
     # so detection works identically for left and right hands without checking handedness.
@@ -442,9 +447,132 @@ def classify_gesture(lm, aspect=DEFAULT_DETECT_ASPECT):
         }
         pose = pose_by_bits.get(up_bits)
         if pose is not None:
-            return GestureClassification(pose, up_bits, thumb_out, thumb_dir, palm_len)
+            return GestureClassification(
+                pose, up_bits, thumb_out, thumb_dir, palm_len, pointing_ok=pointing_ok
+            )
 
-    return GestureClassification(None, up_bits, thumb_out, thumb_dir, palm_len)
+    return GestureClassification(
+        None, up_bits, thumb_out, thumb_dir, palm_len, pointing_ok=pointing_ok
+    )
+
+
+@dataclass(frozen=True)
+class PointingRay:
+    """Palm-normalized index MCP -> tip ray in a consistent physical-camera coordinate system."""
+
+    dx: float
+    dy: float
+    dz: float
+    angle_deg: float
+
+
+def compute_pointing_ray(lm, aspect=DEFAULT_DETECT_ASPECT, mirrored=False):
+    """Compute a 3D index-finger ray; angle uses atan2(dy, dx), depth is normalized dz."""
+    if not lm or len(lm) < 21:
+        return None
+    palm_len = math.hypot((lm[9].x - lm[0].x) * aspect, lm[9].y - lm[0].y)
+    if palm_len < MIN_PALM_LEN:
+        return None
+
+    mcp, tip = lm[5], lm[8]
+    inv_palm = 1.0 / palm_len
+    dx = (tip.x - mcp.x) * aspect * inv_palm
+    dy = (tip.y - mcp.y) * inv_palm
+    # MediaPipe z is relative depth in roughly image-width units, matching gesture_ml.py.
+    dz = (float(getattr(tip, "z", 0.0)) - float(getattr(mcp, "z", 0.0))) * inv_palm
+    if mirrored:
+        # Frames are flipped before inference by default; restore physical left/right direction.
+        dx = -dx
+    if math.sqrt(dx * dx + dy * dy + dz * dz) < 1e-6:
+        return None
+    return PointingRay(dx, dy, dz, math.degrees(math.atan2(dy, dx)))
+
+
+def _angle_distance_deg(a, b):
+    """Shortest circular distance between two degree angles (0..180)."""
+    return abs((a - b + 180.0) % 360.0 - 180.0)
+
+
+@dataclass(frozen=True)
+class PointingZone:
+    """One angular/depth region mapped to an existing OBS scene action."""
+
+    pose: str
+    target: str
+    angle_deg: float | None
+    tolerance_deg: float
+    min_depth: float
+    max_depth: float
+
+    @classmethod
+    def from_action(cls, pose, action):
+        if action.get("kind", "scene") != "scene":
+            raise ValueError(f"Pointing action {pose!r} must be a scene action")
+        target = str(action.get("target", "")).strip()
+        if not target:
+            raise ValueError(f"Pointing action {pose!r} requires an OBS scene target")
+        spec = action.get("pointing")
+        if not isinstance(spec, dict):
+            raise ValueError(f"Pointing action {pose!r} requires a pointing object")
+
+        raw_angle = spec.get("angle_deg")
+        angle = None if raw_angle is None else float(raw_angle)
+        if angle is not None and not math.isfinite(angle):
+            raise ValueError(f"Pointing action {pose!r} angle_deg must be finite or null")
+        tolerance = float(spec.get("tolerance_deg", 25.0))
+        if not math.isfinite(tolerance) or not 0.0 < tolerance <= 180.0:
+            raise ValueError(f"Pointing action {pose!r} tolerance_deg must be in (0, 180]")
+
+        depth = spec.get("depth", [-math.inf, math.inf])
+        if not isinstance(depth, (list, tuple)) or len(depth) != 2:
+            raise ValueError(f"Pointing action {pose!r} depth must be [minimum, maximum]")
+        min_depth, max_depth = (float(v) for v in depth)
+        if math.isnan(min_depth) or math.isnan(max_depth) or min_depth > max_depth:
+            raise ValueError(f"Pointing action {pose!r} depth requires minimum <= maximum")
+        return cls(pose, target, angle, tolerance, min_depth, max_depth)
+
+    def matches(self, ray):
+        if ray is None or not self.min_depth <= ray.dz <= self.max_depth:
+            return False
+        if self.angle_deg is None:
+            # A depth-only zone remains usable when the XY angle is nearly degenerate.
+            return True
+        if math.hypot(ray.dx, ray.dy) < 1e-6:
+            return False
+        return _angle_distance_deg(ray.angle_deg, self.angle_deg) <= self.tolerance_deg
+
+
+class DirectionalPointingMapper:
+    """Match an index-finger ray to configured scene actions in JSON insertion order."""
+
+    def __init__(self, zones):
+        self.zones = tuple(zones)
+        self.pose_names = frozenset(zone.pose for zone in self.zones)
+
+    @classmethod
+    def from_actions(cls, actions):
+        zones = [
+            PointingZone.from_action(pose, action)
+            for pose, action in actions.items()
+            if action.get("pointing") is not None
+        ]
+        return cls(zones) if zones else None
+
+    def match(self, ray):
+        for zone in self.zones:
+            if zone.matches(ray):
+                return zone.pose
+        return None
+
+    def map(self, lm, aspect=DEFAULT_DETECT_ASPECT, mirrored=False):
+        return self.match(compute_pointing_ray(lm, aspect=aspect, mirrored=mirrored))
+
+
+def pointing_allowed(classification, pointing_poses, ml_label=None, ml_override=False):
+    """Use a confident MLP pointing class as the gate, otherwise use rule-based finger geometry."""
+    if ml_override:
+        return ml_label == "1-finger" or ml_label in pointing_poses
+    return bool(classification and classification.pointing_ok)
 
 
 def pick_tess_reaction(action_target, index=None):
@@ -1738,6 +1866,7 @@ def main(argv=None):
     if args.record_gesture:
         args.dry_run = True
     actions = load_action_map(args.config or None, scenes_only=args.scenes_only, enable_dynamic=args.dynamic)
+    pointing_mapper = DirectionalPointingMapper.from_actions(actions)
 
     if args.tune:
         args.preview = True
@@ -1822,6 +1951,12 @@ def main(argv=None):
         f"{' | DRY-RUN' if args.dry_run else ''}{' | DANCE-MODE' if args.dance_mode else ''}"
     )
     log("Mappings: " + ", ".join(f"{p} -> {action_summary(a)}" for p, a in actions.items()))
+    if pointing_mapper is not None:
+        log(
+            "Directional pointing zones: "
+            + ", ".join(f"{zone.pose} -> {zone.target}" for zone in pointing_mapper.zones)
+            + f" | mirrored={'yes' if not args.no_flip else 'no'}"
+        )
 
     pause_path = Path(args.pause_file) if args.pause_file else None
     hold_seconds = args.hold
@@ -1927,11 +2062,29 @@ def main(argv=None):
 
             # If an ML classifier is loaded, let confident predictions override hand-tuned rules
             # (including a confident 'none' class that explicitly suppresses false positives).
+            ml_label = None
+            ml_override = False
             if ml_model is not None and lm0 is not None and in_zone:
                 feats = ml_extract(lm0, aspect=detect_aspect, include_z=ml_model.include_z)
                 ml_label, ml_conf = ml_model.predict(feats)
                 if ml_label is not None and ml_conf >= args.ml_conf:
+                    ml_override = True
                     raw_pose = None if ml_label == "none" else ml_label
+
+            # Configured pointing zones reserve clear index-only points for camera selection.
+            # The MLP can gate pointing classes, while a confident 'none' or unrelated pose blocks them.
+            # No zone match deliberately produces no action instead of firing generic "1-finger".
+            pointing_ray = None
+            if (
+                pointing_mapper is not None
+                and lm0 is not None
+                and in_zone
+                and pointing_allowed(classification, pointing_mapper.pose_names, ml_label, ml_override)
+            ):
+                pointing_ray = compute_pointing_ray(
+                    lm0, aspect=detect_aspect, mirrored=not args.no_flip
+                )
+                raw_pose = pointing_mapper.match(pointing_ray)
 
             # Dynamic swipes bypass static pose smoothing since they are instantaneous motion events.
             dyn_pose = dynamic_tracker.update(lm0 if in_zone else None, now, aspect=detect_aspect) if dynamic_tracker else None
@@ -2050,6 +2203,8 @@ def main(argv=None):
                     tune_info = f"hold={hold_seconds:.2f}s [/]  det={det_conf:.2f} [-/=]  trk={track_conf:.2f} [,/.]  [r] reset"
                 elif recorder is not None:
                     tune_info = f"REC {args.record_gesture}: {recorder.count} samples"
+                elif pointing_ray is not None:
+                    tune_info = f"point angle={pointing_ray.angle_deg:.1f} deg  depth={pointing_ray.dz:.2f}"
                 elif dynamic_tracker is not None and dynamic_tracker.pinch_ratio is not None:
                     tune_info = f"pinch={dynamic_tracker.pinch_ratio:.2f}"
                 else:

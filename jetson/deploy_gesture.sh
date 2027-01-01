@@ -11,6 +11,7 @@ TARGET="${1:-${USER}@jetson.local}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ENV_FILE="$REPO_ROOT/.env"
 MODEL_LOCAL="$HOME/gesture-obs/hand_landmarker.task"
+CONFIG_LOCAL="$REPO_ROOT/pointing.config.json"
 MODEL_URL="https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"
 
 if [[ ! -f "$REPO_ROOT/gesture/gesture_obs.py" ]]; then
@@ -57,6 +58,13 @@ scp "$REPO_ROOT/gesture/gesture_obs.py" \
     "$REPO_ROOT/jetson/gesture-obs.service" \
     "${TARGET}:~/gesture-obs/"
 
+GESTURE_CONFIG_ENV=""
+if [[ -f "$CONFIG_LOCAL" ]]; then
+  echo "==> Copying directional pointing config..."
+  scp "$CONFIG_LOCAL" "${TARGET}:~/gesture-obs/gesture_config.json"
+  GESTURE_CONFIG_ENV="GESTURE_CONFIG=~/gesture-obs/gesture_config.json"
+fi
+
 ML_MODEL_ENV=""
 if [[ -f "$REPO_ROOT/gesture/gesture_mlp.json" ]]; then
   echo "==> Copying trained gesture_mlp.json..."
@@ -81,6 +89,7 @@ GESTURE_ENDING_HOLD=${GESTURE_ENDING_HOLD}
 GESTURE_SMOOTH_WINDOW=3
 GESTURE_DEBUG_PORT=8093
 ${ML_MODEL_ENV}
+${GESTURE_CONFIG_ENV}
 CAM_INDEX=0
 EOF
 

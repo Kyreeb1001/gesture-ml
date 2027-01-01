@@ -13,6 +13,7 @@ Webcam (V4L2/MJPG or AVFoundation)
       -> ROI Trigger Zone (ignores hands outside the box)
         -> TinyLandmarkMLP (63-float 3D vector, pure Python)
         -> Rule-based geometry fallback (classify_gesture)
+        -> DirectionalPointingMapper (optional angle/depth camera zones)
         -> DynamicGestureTracker (horizontal swipes + pinch ratio)
       -> PoseSmoother (majority vote over N frames)
         -> Hold timer + wrist-drift guard + latch + cooldowns
@@ -33,6 +34,7 @@ I wanted the gesture stack to stay small enough to share a Jetson Orin Nano with
 
 - **3D Pure-Python MLP (`gesture/gesture_ml.py`)**: Takes all 21 MediaPipe landmarks and turns them into a 63-float vector (`dx, dy, dz` per point), aspect-corrected and normalized by palm length so hand size and position don't throw it off. Including `z`-depth lets it tell when I'm pointing toward vs. away from a lens. Trains with mini-batch Adam + L2 weight decay in stdlib Python, prints the exact parameter count, and saves to a small JSON file (`gesture/gesture_mlp.json`). Still backward-compatible with older 42-float 2D CSVs.
 - **Hybrid Classification (`gesture/gesture_obs.py`)**: If the MLP is confident (`>= --ml-conf`, default `0.80`), it overrides the built-in geometry rules—including a `"none"` class to block false triggers while talking or moving around. Otherwise it falls back to `classify_gesture()`.
+- **Directional Camera Pointing**: Optional `--config` scene actions map a palm-normalized 3D index-finger ray to angular/depth camera zones. Mirrored input is corrected automatically, and the preview/MJPEG overlay shows live angle and depth for calibration.
 - **Motion Gestures (`--dynamic`)**: Tracks a short window of wrist positions for `swipe-left` and `swipe-right` plus a scale-invariant `pinch_ratio`. Swipes skip the static pose smoother so they fire fast.
 - **ROI Box & Frame Smoothing (`--roi`, `--smooth-window`)**: Lets you define a normalized trigger zone (`x1,y1,x2,y2`) so hands outside the box are ignored, and uses a majority-vote window (default 3 frames) to filter out 1-frame flickers.
 - **USB Hot-Plug Recovery**: If the webcam drops mid-run, the reader thread catches 30 straight failed reads, releases the dead handle, and retries every 1.5s until the camera comes back.
@@ -45,10 +47,74 @@ The bigger goal I'm working toward is pointing straight at a physical camera dur
 
 - **Setup**: Seated about 8–10 ft from the gesture camera, using a white key LED and a blue contrast LED for clean hand separation.
 - **Training plan**: Record a fresh 63-float 3D dataset (`gesture/landmarks_3d.csv`) under that exact lighting and distance—around 300–500 samples per camera-point pose (`point-cam-1`, `point-cam-2`, etc.) plus 1,000+ dancing `"none"` samples so normal choreography gets ignored—and bump the hidden layer to `--hidden 48`.
-- **Planned upgrades**:
+- **Recently implemented**:
   - `--dance-mode` preset with a shorter hold (~0.15s) and shorter cooldown (~0.8s).
-  - A directional pointing vector (`atan2(dy, dx)` from `lm[5]` to `lm[8]` plus `dz`) to map pointing angles directly to camera zones.
+  - Directional camera pointing using `atan2(dy, dx)` from `lm[5]` to `lm[8]` plus normalized `dz`; see below.
+- **Planned upgrade**:
   - A `--min-palm-len` flag (and possibly `PoseLandmarker` as a fallback) in case hands at 8–10 ft drop below the default `0.05` palm-size floor.
+
+## Directional Camera Pointing
+
+Directional pointing reuses the existing `--config` pose-action map. Add a `pointing` object to any scene action to turn it into a camera zone. Start with the tracked example:
+
+```bash
+cp pointing.config.example.json pointing.config.json
+```
+
+Edit the OBS `target` names and measured zone values in `pointing.config.json` (this local file is gitignored):
+
+```json
+{
+  "point-cam-1": {
+    "label": "Point camera 1",
+    "kind": "scene",
+    "target": "Camera 1",
+    "hold": 0.15,
+    "pointing": {
+      "angle_deg": 180,
+      "tolerance_deg": 30,
+      "depth": [-1.5, 1.5]
+    }
+  },
+  "point-cam-2": {
+    "kind": "scene",
+    "target": "Camera 2",
+    "pointing": {
+      "angle_deg": 0,
+      "tolerance_deg": 30
+    }
+  }
+}
+```
+
+| Field | Meaning |
+| :--- | :--- |
+| `angle_deg` | Zone center in degrees. Optional; omit or use `null` for a depth-only zone. |
+| `tolerance_deg` | Circular half-width around `angle_deg` (default `25`, valid range `0 < value <= 180`). |
+| `depth` | Optional `[minimum, maximum]` normalized `dz` range. Omit for unlimited depth. |
+| `hold` | Optional per-action hold override; useful for fast camera cuts while preserving safer defaults elsewhere. |
+
+The ray runs from index MCP (`lm[5]`) to index tip (`lm[8]`). `x` is aspect-corrected and all components are normalized by palm length. Angles follow image coordinates after mirror correction: **right = 0°, down = 90°, left = ±180°, up = -90°**. Negative depth means the tip is closer to the gesture camera than the MCP; positive depth means farther away. If zones overlap, the first matching JSON entry wins.
+
+The watcher mirrors frames before inference by default, so it negates `dx` to keep zone angles consistent with physical direction. Use `--no-flip` only when running unmirrored; the mapper then applies no mirror correction.
+
+Pointing requires either:
+
+- Rule geometry: a clearly extended index with middle, ring, and pinky curled. This also supports horizontal points that do not classify as upright `1-finger`.
+- A confident MLP `1-finger` class or a class whose name matches a configured pointing action. Confident `none` and unrelated classes block pointing.
+
+When zones are configured, a clear index-only point is reserved for camera selection. If no zone matches, it does **not** fall through to the generic `1-finger` action. Selected zones still pass through smoothing, hold, latch, cooldown, and OBS execution.
+
+Calibrate with a dry run; the preview and MJPEG overlay display `point angle=... depth=...` while the gate is active:
+
+```bash
+python3 gesture/gesture_obs.py \
+  --config pointing.config.json \
+  --preview --dry-run --dance-mode \
+  --debug-port 8093
+```
+
+Point at each physical camera several times, record the displayed angle/depth, and set tolerances with dead zones between cameras. The example angles are placeholders, not calibrated values.
 
 ## Quick Start
 
@@ -84,4 +150,4 @@ python3 gesture/gesture_obs.py --preview --dry-run \
 ```bash
 ./jetson/deploy_gesture.sh <user>@<jetson-host>.local
 ```
-This copies the gesture scripts and `systemd --user` unit over SSH, builds the `.venv`, runs a 5-second synthetic benchmark, and starts the service with the MJPEG debug stream on port `8093`.
+This copies the gesture scripts and `systemd --user` unit over SSH, builds the `.venv`, runs a 5-second synthetic benchmark, and starts the service with the MJPEG debug stream on port `8093`. If a local `pointing.config.json` exists, deployment also copies it to `~/gesture-obs/gesture_config.json` and sets `GESTURE_CONFIG` in the Jetson environment.

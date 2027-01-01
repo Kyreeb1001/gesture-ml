@@ -1,0 +1,35 @@
+{
+  "point-cam-1": {
+    "label": "Point camera 1 (left)",
+    "kind": "scene",
+    "target": "Camera 1",
+    "hold": 0.15,
+    "pointing": {
+      "angle_deg": 180,
+      "tolerance_deg": 30,
+      "depth": [-1.5, 1.5]
+    }
+  },
+  "point-cam-2": {
+    "label": "Point camera 2 (center/up)",
+    "kind": "scene",
+    "target": "Camera 2",
+    "hold": 0.15,
+    "pointing": {
+      "angle_deg": -90,
+      "tolerance_deg": 30,
+      "depth": [-1.5, 1.5]
+    }
+  },
+  "point-cam-3": {
+    "label": "Point camera 3 (right)",
+    "kind": "scene",
+    "target": "Camera 3",
+    "hold": 0.15,
+    "pointing": {
+      "angle_deg": 0,
+      "tolerance_deg": 30,
+      "depth": [-1.5, 1.5]
+    }
+  }
+}
