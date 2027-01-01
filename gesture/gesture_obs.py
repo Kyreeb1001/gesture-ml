@@ -184,11 +184,11 @@ DYNAMIC_DEFAULT_ACTIONS = {
     "swipe-left":  {"label": "swipe-left",  "kind": "light_scene", "target": "live",   "hold": 0.05},
 }
 
-VALID_ACTION_KINDS = ("scene", "marker", "clip", "tess", "light_scene", "light_alert")
+VALID_ACTION_KINDS = ("scene", "camera", "marker", "clip", "tess", "light_scene", "light_alert")
 
 
 def load_action_map(config_path=None, scenes_only=False, enable_dynamic=False):
-    """Build the active pose -> action table, optionally merging JSON overrides or filtering to scenes."""
+    """Build the active pose -> action table, optionally merging JSON overrides or filtering to scene/camera actions."""
     actions = copy.deepcopy(DEFAULT_ACTIONS)
     if enable_dynamic:
         # Merge default swipe actions only when dynamic tracking is explicitly turned on.
@@ -214,11 +214,15 @@ def load_action_map(config_path=None, scenes_only=False, enable_dynamic=False):
                 merged = {**cur, **spec}
                 if merged.get("kind") not in VALID_ACTION_KINDS:
                     raise ValueError(f"Unsupported gesture action kind for {pose!r}: {merged.get('kind')!r}")
+                if merged.get("kind") == "camera":
+                    for field in ("scene", "target", "camera_group"):
+                        if not str(merged.get(field, "")).strip():
+                            raise ValueError(f"Camera action {pose!r} requires {field}")
                 actions[pose] = merged
             else:
                 raise ValueError(f"Invalid config entry for {pose!r}")
     if scenes_only:
-        actions = {k: v for k, v in actions.items() if v.get("kind") == "scene"}
+        actions = {k: v for k, v in actions.items() if v.get("kind") in ("scene", "camera")}
     return actions
 
 
@@ -227,6 +231,8 @@ def action_summary(action):
     target = action.get("target", "")
     if kind == "scene":
         return target
+    if kind == "camera":
+        return f"{action.get('scene', '')}/{target}"
     if kind == "marker":
         return "marker"
     if kind == "clip":
@@ -238,6 +244,26 @@ def action_summary(action):
     if kind == "light_alert":
         return f"alert:{target}"
     return target or kind
+
+
+def camera_group_sources(actions, action):
+    """Return unique source names in the action's scene + camera_group, preserving config order."""
+    scene = action.get("scene", "")
+    group = action.get("camera_group", "")
+    sources = []
+    for candidate in actions.values():
+        if (
+            candidate.get("kind") == "camera"
+            and candidate.get("scene", "") == scene
+            and candidate.get("camera_group", "") == group
+        ):
+            source = str(candidate.get("target", "")).strip()
+            if source and source not in sources:
+                sources.append(source)
+    target = str(action.get("target", "")).strip()
+    if target and target not in sources:
+        sources.append(target)
+    return tuple(sources)
 
 
 def required_hold_seconds(action_or_scene, hold_seconds, ending_hold_seconds):
@@ -495,7 +521,7 @@ def _angle_distance_deg(a, b):
 
 @dataclass(frozen=True)
 class PointingZone:
-    """One angular/depth region mapped to an existing OBS scene action."""
+    """One angular/depth region mapped to an existing OBS scene or camera action."""
 
     pose: str
     target: str
@@ -506,11 +532,16 @@ class PointingZone:
 
     @classmethod
     def from_action(cls, pose, action):
-        if action.get("kind", "scene") != "scene":
-            raise ValueError(f"Pointing action {pose!r} must be a scene action")
+        kind = action.get("kind", "scene")
+        if kind not in ("scene", "camera"):
+            raise ValueError(f"Pointing action {pose!r} must be a scene or camera action")
+        if kind == "camera":
+            for field in ("scene", "camera_group"):
+                if not str(action.get(field, "")).strip():
+                    raise ValueError(f"Camera action {pose!r} requires {field}")
         target = str(action.get("target", "")).strip()
         if not target:
-            raise ValueError(f"Pointing action {pose!r} requires an OBS scene target")
+            raise ValueError(f"Pointing action {pose!r} requires an OBS scene or source target")
         spec = action.get("pointing")
         if not isinstance(spec, dict):
             raise ValueError(f"Pointing action {pose!r} requires a pointing object")
@@ -543,7 +574,7 @@ class PointingZone:
 
 
 class DirectionalPointingMapper:
-    """Match an index-finger ray to configured scene actions in JSON insertion order."""
+    """Match an index-finger ray to configured scene/camera actions in JSON insertion order."""
 
     def __init__(self, zones):
         self.zones = tuple(zones)
@@ -980,7 +1011,7 @@ class SharedCooldownFile:
 
 
 class DirectOBSBackend:
-    """Direct obsws-python backend with auto-reconnect and active-scene skip."""
+    """Direct obsws-python backend with reconnect, scene switching, and camera-source switching."""
 
     def __init__(self, host, port, password, cooldown_file=None, source_name="gesture"):
         self.host = host
@@ -1060,6 +1091,83 @@ class DirectOBSBackend:
         except Exception as e:
             return {"ok": False, "switched": False, "skipped": None, "scene": scene, "error": str(e)}
 
+    def switch_camera(
+        self,
+        scene,
+        target,
+        sources,
+        camera_group,
+        gesture_label,
+        cooldown_seconds,
+        dry_run=False,
+    ):
+        """Enable one camera source and disable its siblings without changing the OBS scene."""
+        sources = tuple(dict.fromkeys(str(s).strip() for s in sources if str(s).strip()))
+        if target not in sources:
+            sources += (target,)
+        rem, last_src = self.cooldown_file.check_remaining(cooldown_seconds)
+        if rem > 0:
+            return {
+                "ok": True,
+                "switched": False,
+                "skipped": "cooldown",
+                "scene": scene,
+                "target": target,
+                "cooldown_remaining": round(rem, 2),
+                "last_source": last_src,
+            }
+        if dry_run:
+            return {
+                "ok": True,
+                "switched": False,
+                "skipped": "dry_run",
+                "scene": scene,
+                "target": target,
+                "sources": sources,
+                "camera_group": camera_group,
+            }
+
+        try:
+            # Resolve every ID before changing visibility so a typo cannot blank the scene halfway through.
+            item_ids = {}
+            for source in sources:
+                resp = self._call(lambda c, source=source: c.get_scene_item_id(scene, source))
+                item_id = getattr(resp, "scene_item_id", None)
+                if item_id is None and isinstance(resp, dict):
+                    item_id = resp.get("scene_item_id")
+                if item_id is None:
+                    raise RuntimeError(f"OBS returned no scene item ID for {source!r} in {scene!r}")
+                item_ids[source] = int(item_id)
+
+            # Enable first so the selected feed is ready before other feeds are hidden.
+            self._call(lambda c: c.set_scene_item_enabled(scene, item_ids[target], True))
+            for source in sources:
+                if source != target:
+                    self._call(
+                        lambda c, source=source: c.set_scene_item_enabled(
+                            scene, item_ids[source], False
+                        )
+                    )
+            self.cooldown_file.record(self.source_name, f"{scene}/{target}")
+            return {
+                "ok": True,
+                "switched": True,
+                "skipped": None,
+                "scene": scene,
+                "target": target,
+                "sources": sources,
+                "camera_group": camera_group,
+            }
+        except Exception as e:
+            return {
+                "ok": False,
+                "switched": False,
+                "skipped": None,
+                "scene": scene,
+                "target": target,
+                "error": str(e),
+            }
+
     def save_clip(self, gesture_label, cooldown_seconds, dry_run=False):
         if dry_run:
             return {"ok": True, "clipped": False, "skipped": "dry_run"}
@@ -1108,7 +1216,7 @@ class DirectOBSBackend:
 class ControlRouterBackend:
     """
     Routes gesture triggers through an optional HTTP control server (/api/obs/scene,
-    /api/obs/clip, /api/marker, /api/cat/say, /api/gesture/light), sharing OBS
+    /api/obs/camera, /api/obs/clip, /api/marker, /api/cat/say, /api/gesture/light), sharing OBS
     credentials, active-scene sync, and cooldowns. Accepts comma-separated URLs
     for mDNS -> LAN IP failover, plus optional DirectOBSBackend fallback.
     """
@@ -1246,6 +1354,64 @@ class ControlRouterBackend:
             },
             fallback_fn=fb,
         )
+
+    def switch_camera(
+        self,
+        scene,
+        target,
+        sources,
+        camera_group,
+        gesture_label,
+        cooldown_seconds,
+        dry_run=False,
+    ):
+        sources = tuple(dict.fromkeys(str(s).strip() for s in sources if str(s).strip()))
+        if target not in sources:
+            sources += (target,)
+        if dry_run:
+            return {
+                "ok": True,
+                "switched": False,
+                "skipped": "dry_run",
+                "scene": scene,
+                "target": target,
+                "sources": sources,
+                "camera_group": camera_group,
+            }
+        fb = (
+            (
+                lambda: self.fallback.switch_camera(
+                    scene=scene,
+                    target=target,
+                    sources=sources,
+                    camera_group=camera_group,
+                    gesture_label=gesture_label,
+                    cooldown_seconds=cooldown_seconds,
+                    dry_run=False,
+                )
+            )
+            if self.fallback is not None
+            else None
+        )
+        res = self._post_json(
+            "/api/obs/camera",
+            {
+                "scene": scene,
+                "target": target,
+                "sources": list(sources),
+                "camera_group": camera_group,
+                "source": self.source_name,
+                "gesture": gesture_label,
+                "cooldown": cooldown_seconds,
+            },
+            fallback_fn=fb,
+        )
+        # Older routers can coexist with a direct OBS fallback while /api/obs/camera is rolled out.
+        if fb is not None and res.get("error") in ("HTTP 404", "HTTP 501"):
+            res = fb()
+            if isinstance(res, dict):
+                res["via"] = "direct_fallback"
+        return res
 
     def save_clip(self, gesture_label, cooldown_seconds, dry_run=False):
         if dry_run:
@@ -1543,7 +1709,7 @@ def run_benchmark(args, model_path):
     return 0
 
 
-def execute_action(backend, action, args):
+def execute_action(backend, action, args, actions=None):
     """Dispatch a held gesture action to the active backend and return a normalized result dict."""
     kind = action.get("kind", "scene")
     target = action.get("target", "")
@@ -1599,6 +1765,65 @@ def execute_action(backend, action, args):
             "update_cooldown": None,
             "action_text": f"error: {err}",
             "log": f"gesture={label} -> switch failed: {err}",
+        }
+
+    if kind == "camera":
+        scene = action.get("scene", "")
+        camera_group = action.get("camera_group", "")
+        sources = camera_group_sources(actions, action) if actions is not None else (target,)
+        res = backend.switch_camera(
+            scene=scene,
+            target=target,
+            sources=sources,
+            camera_group=camera_group,
+            gesture_label=label,
+            cooldown_seconds=args.cooldown,
+            dry_run=args.dry_run,
+        )
+        camera_name = f"{scene}/{target}"
+        if res.get("switched"):
+            return {
+                "fired": True,
+                "update_cooldown": "scene",
+                "action_text": f"{label} -> {camera_name}",
+                "log": f"gesture={label} -> enabled camera \"{target}\" in OBS scene \"{scene}\"",
+            }
+        if res.get("skipped") == "already_active":
+            return {
+                "fired": False,
+                "update_cooldown": None,
+                "action_text": f"{label} ({target} already visible)",
+                "log": f"gesture={label} -> skipped (camera \"{target}\" already visible)",
+            }
+        if res.get("skipped") == "cooldown":
+            rem = res.get("cooldown_remaining", 0.0)
+            src = res.get("last_source") or "other"
+            return {
+                "fired": False,
+                "update_cooldown": None,
+                "action_text": f"cooldown ({src})",
+                "log": f"gesture={label} -> camera skipped (shared cooldown {rem:.1f}s from {src})",
+            }
+        if res.get("skipped") == "paused":
+            return {
+                "fired": False,
+                "update_cooldown": None,
+                "action_text": "ignored (paused)",
+                "log": f"gesture={label} -> camera ignored (paused)",
+            }
+        if res.get("skipped") == "dry_run":
+            return {
+                "fired": True,
+                "update_cooldown": "scene",
+                "action_text": f"[dry run] {label} -> {camera_name}",
+                "log": f"[dry run] gesture={label} -> would enable \"{target}\" and disable its group siblings in \"{scene}\"",
+            }
+        err = res.get("error", "unknown error")
+        return {
+            "fired": False,
+            "update_cooldown": None,
+            "action_text": f"camera error: {err}",
+            "log": f"gesture={label} -> camera switch failed: {err}",
         }
 
     if kind == "marker":
@@ -1750,13 +1975,13 @@ def parse_args(argv=None):
     p.add_argument("--cam-fps", type=int, default=DEFAULT_CAM_FPS, help="Requested capture FPS (default: 30)")
     p.add_argument("--model", default=DEFAULT_MODEL_PATH, help="Path to hand_landmarker.task")
     p.add_argument("--config", default=os.getenv("GESTURE_CONFIG", ""), help="Optional JSON file overriding pose actions")
-    p.add_argument("--scenes-only", action="store_true", help="Only enable OBS scene-switch gestures (disable marker/clip/Tess)")
+    p.add_argument("--scenes-only", action="store_true", help="Only enable OBS scene/camera-switch gestures (disable marker/clip/Tess)")
     p.add_argument(
         "--dance-mode",
         action="store_true",
         default=os.getenv("GESTURE_DANCE_MODE", "").strip().lower() in ("1", "true", "yes", "on"),
         help=(
-            f"Low-latency preset for rapid scene cuts "
+            f"Low-latency preset for rapid scene/camera cuts "
             f"(hold={DANCE_MODE_HOLD_SECONDS:.2f}s, cooldown={DANCE_MODE_COOLDOWN_SECONDS:.1f}s; "
             f"explicit --hold/--cooldown override)"
         ),
@@ -1765,7 +1990,7 @@ def parse_args(argv=None):
     # when resolving --dance-mode precedence after parsing.
     p.add_argument("--hold", type=float, default=None, help="Hold debounce seconds (default: 0.25, or 0.15 with --dance-mode)")
     p.add_argument("--ending-hold", type=float, default=DEFAULT_ENDING_HOLD_SECONDS, help="Hold debounce seconds for Ending scene (default: 0.6)")
-    p.add_argument("--cooldown", type=float, default=None, help="Scene switch cooldown seconds (default: 3.0, or 0.8 with --dance-mode)")
+    p.add_argument("--cooldown", type=float, default=None, help="Scene/camera switch cooldown seconds (default: 3.0, or 0.8 with --dance-mode)")
     p.add_argument("--action-cooldown", type=float, default=DEFAULT_ACTION_COOLDOWN_SECONDS, help="Non-scene action cooldown seconds (default: 3.0)")
     p.add_argument("--min-det-conf", type=float, default=float(os.getenv("GESTURE_MIN_DET_CONF", "0.7")), help="Min hand detection confidence")
     p.add_argument("--min-track-conf", type=float, default=float(os.getenv("GESTURE_MIN_TRACK_CONF", "0.6")), help="Min hand tracking confidence")
@@ -1954,7 +2179,10 @@ def main(argv=None):
     if pointing_mapper is not None:
         log(
             "Directional pointing zones: "
-            + ", ".join(f"{zone.pose} -> {zone.target}" for zone in pointing_mapper.zones)
+            + ", ".join(
+                f"{zone.pose} -> {action_summary(actions[zone.pose])}"
+                for zone in pointing_mapper.zones
+            )
             + f" | mirrored={'yes' if not args.no_flip else 'no'}"
         )
 
@@ -2107,7 +2335,7 @@ def main(argv=None):
             cooldown_rem = 0.0
             if action:
                 # Separate cooldown buckets so e.g. dropping a marker doesn't block a scene switch.
-                bucket = "scene" if action.get("kind") == "scene" else action.get("kind")
+                bucket = "scene" if action.get("kind") in ("scene", "camera") else action.get("kind")
                 cd_len = args.cooldown if bucket == "scene" else args.action_cooldown
                 last_t = last_fire_by_bucket.get(bucket, -1e9)
                 cooldown_rem = max(0.0, cd_len - (now - last_t))
@@ -2134,7 +2362,7 @@ def main(argv=None):
                 held = now - hold_start
                 hold_frac = min(1.0, held / max(req_hold, 1e-3))
                 if held >= req_hold:
-                    outcome = execute_action(backend, action, args)
+                    outcome = execute_action(backend, action, args, actions=actions)
                     latched_pose = pose
                     last_pose = None
                     hold_anchor = None

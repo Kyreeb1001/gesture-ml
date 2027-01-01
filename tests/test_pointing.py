@@ -154,6 +154,10 @@ class PointingConfigTests(unittest.TestCase):
         mapper = gesture_obs.DirectionalPointingMapper.from_actions(actions)
         self.assertEqual(len(mapper.zones), 3)
         self.assertTrue(all(zone.target.startswith("Camera ") for zone in mapper.zones))
+        camera_actions = [actions[f"point-cam-{i}"] for i in (1, 2, 3)]
+        self.assertTrue(all(action["kind"] == "camera" for action in camera_actions))
+        self.assertTrue(all(action["scene"] == "Dance" for action in camera_actions))
+        self.assertTrue(all(action["camera_group"] == "dance-cameras" for action in camera_actions))
 
     def test_config_actions_create_scene_zones(self):
         config = {

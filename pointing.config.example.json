@@ -1,8 +1,10 @@
 {
   "point-cam-1": {
     "label": "Point camera 1 (left)",
-    "kind": "scene",
+    "kind": "camera",
+    "scene": "Dance",
     "target": "Camera 1",
+    "camera_group": "dance-cameras",
     "hold": 0.15,
     "pointing": {
       "angle_deg": 180,
@@ -12,8 +14,10 @@
   },
   "point-cam-2": {
     "label": "Point camera 2 (center/up)",
-    "kind": "scene",
+    "kind": "camera",
+    "scene": "Dance",
     "target": "Camera 2",
+    "camera_group": "dance-cameras",
     "hold": 0.15,
     "pointing": {
       "angle_deg": -90,
@@ -23,8 +27,10 @@
   },
   "point-cam-3": {
     "label": "Point camera 3 (right)",
-    "kind": "scene",
+    "kind": "camera",
+    "scene": "Dance",
     "target": "Camera 3",
+    "camera_group": "dance-cameras",
     "hold": 0.15,
     "pointing": {
       "angle_deg": 0,
