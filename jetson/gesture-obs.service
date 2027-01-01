@@ -1,0 +1,26 @@
+# Systemd user/system service for headless Jetson Orin Nano deployment.
+# Canonical copy lives in govee-stream/jetson/gesture-obs.service.
+# Install as a user service (no root needed, auto-starts with linger):
+#   mkdir -p ~/.config/systemd/user
+#   cp ~/gesture-obs/gesture-obs.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now gesture-obs.service
+#   sudo loginctl enable-linger $USER
+
+[Unit]
+Description=OBS Hand-Gesture Switcher (MediaPipe HandLandmarker)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/gesture-obs
+EnvironmentFile=-%h/gesture-obs/.env
+# Headless by default (no --preview). Talks to Mac control router when GESTURE_CONTROL_URL
+# is set in .env, or directly to OBS WebSocket via OBS_HOST / OBS_PORT / OBS_PASSWORD.
+ExecStart=%h/gesture-obs/.venv/bin/python -u %h/gesture-obs/gesture_obs.py --source-name gesture-jetson --wait-camera
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
